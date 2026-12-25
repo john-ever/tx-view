@@ -20,6 +20,7 @@
   .row { display: flex; gap: 8px; margin-top: 10px; }
   button { flex: 1; font: inherit; font-weight: 600; padding: 11px 8px; border-radius: 10px; border: 0; background: var(--accent); color: #fff; }
   button.plain { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  button.narrow { flex: 0 0 auto; padding-left: 16px; padding-right: 16px; }
   button:disabled { opacity: .5; }
   .head { font-weight: 600; }
   .dim { color: var(--dim); font-size: 14px; }
@@ -42,6 +43,7 @@
   <div class="card">
     <textarea id="input" placeholder="貼上交易雜湊或 Arbiscan 網址" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
     <div class="row">
+      <button id="wipe" class="plain narrow">清除</button>
       <button id="paste" class="plain">貼上並查詢</button>
       <button id="go">查詢</button>
     </div>
@@ -349,6 +351,10 @@ async function run(text) {
 }
 
 $('go').addEventListener('click', () => run($('input').value));
+// 查下一筆：「清除」一鍵清空；點輸入框會把舊內容全選，直接貼上就蓋掉；貼上的是交易就立刻查。
+$('wipe').addEventListener('click', () => { $('input').value = ''; $('input').focus(); });
+$('input').addEventListener('focus', () => setTimeout(() => { try { $('input').setSelectionRange(0, $('input').value.length); } catch {} }, 0));
+$('input').addEventListener('paste', e => { const t = e.clipboardData?.getData('text') ?? ''; if (parseHash(t)) { e.preventDefault(); $('input').value = t.trim(); $('input').blur(); run(t); } });
 $('paste').addEventListener('click', async () => { try { const t = await navigator.clipboard.readText(); $('input').value = t; run(t); } catch { $('out').replaceChildren(el('div', {class: 'card dim', text: '這個瀏覽器不讓網頁讀剪貼簿：請長按上面的框貼上，再按「查詢」。'})); } });
 $('save').addEventListener('click', () => { const v = $('node').value.trim(); if (/^https:\/\/\S+$/.test(v)) { store.set('node', v); $('node').value = ''; } nodeState(); });
 $('clear').addEventListener('click', () => { store.set('node', null); $('node').value = ''; nodeState(); });
