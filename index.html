@@ -1,0 +1,361 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="單筆損益">
+<title>單筆損益查詢</title>
+<style>
+  :root { color-scheme: light dark; --bg: #f5f5f7; --card: #fff; --ink: #1d1d1f; --dim: #6e6e73; --line: #d2d2d7; --up: #0a7d38; --down: #c5221f; --accent: #0a66d8; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #000; --card: #1c1c1e; --ink: #f5f5f7; --dim: #98989d; --line: #38383a; --up: #30d158; --down: #ff6961; --accent: #4da3ff; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 16px 14px 40px; background: var(--bg); color: var(--ink); font: 16px/1.5 -apple-system, "PingFang TC", "Noto Sans TC", system-ui, sans-serif; -webkit-text-size-adjust: 100%; }
+  main { max-width: 560px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 4px 2px 12px; }
+  .card { background: var(--card); border-radius: 14px; padding: 14px; margin-bottom: 12px; }
+  textarea, input[type=password] { width: 100%; font: 14px/1.4 ui-monospace, Menlo, monospace; color: var(--ink); background: var(--bg); border: 1px solid var(--line); border-radius: 10px; padding: 10px; }
+  textarea { height: 64px; resize: none; }
+  .row { display: flex; gap: 8px; margin-top: 10px; }
+  button { flex: 1; font: inherit; font-weight: 600; padding: 11px 8px; border-radius: 10px; border: 0; background: var(--accent); color: #fff; }
+  button.plain { background: transparent; color: var(--accent); border: 1px solid var(--line); }
+  button:disabled { opacity: .5; }
+  .head { font-weight: 600; }
+  .dim { color: var(--dim); font-size: 14px; }
+  .marks { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; margin: 12px 0; }
+  .mark { background: var(--bg); border-radius: 10px; padding: 8px 4px; text-align: center; }
+  .mark b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
+  .up { color: var(--up); } .down { color: var(--down); }
+  ul { margin: 6px 0 0; padding-left: 18px; font-size: 14px; }
+  li { margin: 3px 0; }
+  a { color: var(--accent); }
+  .err { color: var(--down); }
+  details summary { color: var(--dim); font-size: 14px; }
+  .recent button { display: block; width: 100%; text-align: left; font-weight: 400; font-size: 14px; background: transparent; color: var(--ink); border-bottom: 1px solid var(--line); border-radius: 0; padding: 9px 2px; }
+  .recent button:last-child { border-bottom: 0; }
+</style>
+</head>
+<body>
+<main>
+  <h1>單筆損益查詢</h1>
+  <div class="card">
+    <textarea id="input" placeholder="貼上交易雜湊或 Arbiscan 網址" autocapitalize="off" autocorrect="off" spellcheck="false"></textarea>
+    <div class="row">
+      <button id="paste" class="plain">貼上並查詢</button>
+      <button id="go">查詢</button>
+    </div>
+  </div>
+  <div id="out"></div>
+  <div class="card recent" id="recent" hidden></div>
+  <div class="card">
+    <details>
+      <summary>設定：自訂節點</summary>
+      <p class="dim">不填就用公共節點。填了自己的節點網址（例如 Chainstack）會優先使用；網址只存在這支手機的瀏覽器裡，不會傳到別處。</p>
+      <input type="password" id="node" placeholder="https://…" autocapitalize="off" autocorrect="off" spellcheck="false">
+      <div class="row"><button id="save" class="plain">儲存</button><button id="clear" class="plain">清除</button></div>
+      <p class="dim" id="nodeState"></p>
+    </details>
+  </div>
+  <p class="dim">價格用幣安每秒收盤，USDC 計價；WBTC 另乘成交前後 10 分鐘的鏈上溢價，與收益報表同一套算法。只讀公開資料，不需要任何金鑰。</p>
+</main>
+<script type="module">
+// 單筆成交損益：只用公開資料（Arbitrum 節點＋幣安公開行情），在瀏覽器或 Node 都能跑。
+// 估值方式照收益報表：USDC 計價；USDC／USDCE／USDG／DAI 當 1；USDT0＝1/USDCUSDT；
+// 其餘＝幣安 TOKENUSDT／USDCUSDT；WBTC＝BTCUSDT×（1＋成交前後 10 分鐘一般池成交的鏈上溢價）。
+// 這個檔不含任何能指認特定合約的東西：收單合約的位址與事件簽名都取自被查的那筆交易本身。
+
+const PUBLIC_NODES = ['https://arb1.arbitrum.io/rpc', 'https://arbitrum-one-rpc.publicnode.com'];
+const BINANCE = 'https://data-api.binance.vision/api/v3/klines';
+
+// Arbitrum 上常見代幣（公開資訊）。
+const TOKENS = {
+  '0xaf88d065e77c8cc2239327c5edb3a432268e5831': ['USDC', 6], '0x82af49447d8a07e3bd95bd0d56f35241523fbab1': ['WETH', 18],
+  '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9': ['USDT0', 6], '0x912ce59144191c1204e64559fe8253a0e49e6548': ['ARB', 18],
+  '0xf97f4df75117a78c1a5a0dbb814af92458539fb4': ['LINK', 18], '0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f': ['WBTC', 8],
+  '0x0c880f6761f1af8d9aa9c466984b80dab9a8c9e8': ['PENDLE', 18], '0xfa7f8980b0f1e64a2062791cc3b0871572f1f7f0': ['UNI', 18],
+  '0x539bde0d7dbd336b79148aa742883198bbf60342': ['MAGIC', 18], '0x6985884c4392d348587b19cb9eaaf157f13271cd': ['ZRO', 18],
+  '0xba5ddd1f9d7f570dc94a51479a000e3bce967196': ['AAVE', 18], '0xfc5a1a6eb076a2c7ad06ed22c90d7e710e35ad0a': ['GMX', 18],
+  '0xff970a61a04b1ca14834a43f5de4533ebddb5cc8': ['USDCE', 6], '0x2bcc6d6cdbbdc0a4071e48bb3b969b06b3330c07': ['SOL', 9],
+  '0xc87b37a581ec3257b734886d9d3a581f5a9d056c': ['ATH', 18], '0x9623063377ad1b27544c965ccd7342f7ea7e88c7': ['GRT', 18],
+  '0x13ad51ed4f1b7e9dc168d8a00cb3f4ddd85efa60': ['LDO', 18], '0xda10009cbd5d07dd0cecc66161fc93d7c9000da1': ['DAI', 18],
+  '0x11cdb42b0eb46d95f990bedd4695a6e3fa034978': ['CRV', 18], '0xcafcd85d8ca7ad1e1c6f82f651fa15e33aefd07b': ['WOO', 18],
+  '0x004b506865409877c9fa29bfb1eba929984b9bbc': ['USDG', 6], '0x0c1c1c109fe34733fca54b82d7b46b75cfb71f6e': ['CHIP', 18],
+};
+// 用自己參考價報價的池（WOO、Metric、DODO）：顯示類別用，算 WBTC 溢價時也要跳過。
+const QUOTED = {
+  WOO: ['0x01edddb7622ebf952b8eec77f10b1783bd599785', '0x3edbcec0faafd18bf3319e2fb512085a90fa0d32', '0xfc7ce697ea0504e547889745d092e2892e2a37f1', '0xa88de4f2883bdd8622a4b585c538c21e967d7b64', '0xf8a1adc8dc9ae1a9c02f091242157a549ca17db7', '0x9ef42244c7507d94175f8d53c271937f24f489c2', '0x10d6d86f2ee55bce663590b9cffa1d5b2ceacf03', '0x445bd1db4fc3823e525731f63f1318e48439415e', '0x5df4cf2677bd9be7b2dbf049c61de0c4006c5b93', '0xc2304c2957920535aef6c35e3b005570e7e4a899'],
+  Metric: ['0x605aaa1c40281d238781d2960c57a3053b1ad64c', '0x2b4a9de7bdaffea997f5e12d0ebbffddf6aea3d3', '0x58c3812d0ea6691809e5673840f161450a9c277e', '0xea8c5250d5a5b0e96942ca949ffb81729f2df4a8', '0x28f98cba065b1ee558e081a848296b64df2097ce', '0x9e9530481c86860453cca2046c6bc77e95e15ef3'],
+  DODO: ['0x1666ea6e83bcc3473111732ef086ba47e6eddeb7', '0x2e50e3e18c19c7d80b81888a961a13aee49b962e', '0x8f11519f4f7c498e1f940b9de187d9c390321016', '0x0d32a3bb04e8ff29f0974c9d3f3d85012a0b5d14', '0x716aa091d30a88a3e1874d56e99fbf1487cbc65a', '0x436867ddd22eea22db964b86db09c9432a4f4328', '0x9403669fe793fa763ffb7470dc1269a82021c9bc', '0x391f6cb6a6fec5956874633ade7b6cb55dc2865e', '0x1d8b67a2dd23322da1d3c8dab98dc80219762672'],
+};
+const FAMILY = new Map(Object.entries(QUOTED).flatMap(([f, list]) => list.map(a => [a, f])));
+const USDC_PAR = new Set(['USDC', 'USDCE', 'USDG', 'DAI']);
+const PREMIUM_LEGS = new Set(['USDC', 'USDCE', 'USDG', 'USDT0', 'WETH']);
+const HORIZONS = [0, 5, 30];
+const SHARED = new Set(['0x360e68faccca8ca495c1b759fd9eee466db9fb32', '0x5520385bfcf07ec87c4c53a7d8d65595dff69fa4']);
+const n = x => Number(BigInt(x ?? '0x0')), hex = b => '0x' + b.toString(16);
+const word = (data, k) => BigInt('0x' + data.slice(2 + 64 * k, 66 + 64 * k));
+
+function parseHash(text) {
+  const m = /0x[0-9a-fA-F]{64}/.exec(String(text ?? ''));
+  return m ? m[0].toLowerCase() : null;
+}
+
+// 報表的 wbtc-premium.mjs，原樣照搬。
+function wbtcPremium(trades, fallbackBp = null, {windowMs = 10 * 60e3, minSideUsd = 500} = {}) {
+  const rows = [];
+  for (const t of trades) {
+    if (t.skip || !(t.wbtc > 0) || !(t.usd > 0) || !(t.btc > 0)) continue;
+    const weight = t.wbtc * t.btc;
+    rows.push({time: t.time, buy: !!t.buy, weight, bp: (t.usd / weight - 1) * 1e4});
+  }
+  rows.sort((a, b) => a.time - b.time);
+  const sums = [[0, 0, 0, 0]];
+  for (const r of rows) { const s = sums[sums.length - 1].slice(), k = r.buy ? 0 : 2; s[k] += r.bp * r.weight; s[k + 1] += r.weight; sums.push(s); }
+  const first = time => { let lo = 0, hi = rows.length; while (lo < hi) { const m = (lo + hi) >> 1; if (rows[m].time < time) lo = m + 1; else hi = m; } return lo; };
+  const middle = (time, w) => {
+    const a = sums[first(time - w)], b = sums[first(time + w + 1)], buy = b[1] - a[1], sell = b[3] - a[3];
+    return buy >= minSideUsd && sell >= minSideUsd ? ((b[0] - a[0]) / buy + (b[2] - a[2]) / sell) / 2 : null;
+  };
+  const all = sums[rows.length], twoSided = all[1] >= minSideUsd && all[3] >= minSideUsd;
+  const premiumAt = time => {
+    if (!twoSided) return fallbackBp;
+    const near = middle(time, windowMs);
+    if (near !== null) return near;
+    let lo = windowMs, hi = windowMs * 2;
+    while (middle(time, hi) === null) { lo = hi; hi *= 2; if (hi > 1e15) return fallbackBp; }
+    while (hi - lo > 1000) { const m = (lo + hi) / 2; if (middle(time, m) === null) lo = m; else hi = m; }
+    return middle(time, hi);
+  };
+  premiumAt.twoSided = twoSided; premiumAt.near = time => twoSided && middle(time, windowMs) !== null; premiumAt.rows = rows.length;
+  return premiumAt;
+}
+
+function client(nodes, fetchImpl, counters) {
+  // 一次請求最多 20 個呼叫；節點不回或回錯就換下一個節點。
+  const post = async (url, calls) => {
+    const r = await fetchImpl(url, {method: 'POST', headers: {'content-type': 'application/json'},
+      body: JSON.stringify(calls.map(([m, p], i) => ({jsonrpc: '2.0', id: i + 1, method: m, params: p})))});
+    const j = await r.json();
+    if (!Array.isArray(j)) throw new Error('bad response');
+    return j.sort((a, b) => a.id - b.id).map(x => { if (x.error) throw new Error('call error'); return x.result; });
+  };
+  return async calls => {
+    const out = [];
+    for (let i = 0; i < calls.length; i += 20) {
+      const part = calls.slice(i, i + 20); let done = false, last;
+      for (let tries = 0; tries < 3 && !done; tries++) for (const url of nodes) {
+        try { out.push(...await post(url, part)); counters.node += part.length; done = true; break; } catch (e) { last = e; }
+      }
+      if (!done) throw new Error('節點沒有回應');
+    }
+    return out;
+  };
+}
+
+// 幣安每秒（或每分鐘）收盤：[開始時間, 收盤]，照時間排序。
+async function series(fetchImpl, counters, symbol, interval, from, to) {
+  const step = interval === '1s' ? 1000 : 60000, out = [];
+  for (let t = from - (from % step); t <= to; t += 1000 * step) {
+    let ok = false;
+    for (let tries = 0; tries < 3 && !ok; tries++) {
+      try {
+        const r = await (await fetchImpl(`${BINANCE}?symbol=${symbol}&interval=${interval}&startTime=${t}&endTime=${Math.min(to, t + 1000 * step - 1)}&limit=1000`)).json();
+        counters.binance++;
+        if (Array.isArray(r)) { for (const k of r) out.push([k[0], +k[4]]); ok = true; }
+      } catch {}
+    }
+    if (!ok) throw new Error(`幣安行情讀不到（${symbol}）`);
+  }
+  return out;
+}
+const at = (a, t) => { let lo = 0, hi = a.length - 1, v = null; while (lo <= hi) { const m = (lo + hi) >> 1; if (a[m][0] <= t) { v = a[m][1]; lo = m + 1; } else hi = m - 1; } return v; };
+const binanceSymbol = s => USDC_PAR.has(s) ? null : s === 'USDT0' ? 'USDT' : (s === 'WETH' ? 'ETH' : s === 'WBTC' ? 'BTC' : s) + 'USDT';
+
+function decodeFill(log) {
+  return {tx: log.transactionHash.toLowerCase(), block: n(log.blockNumber), venue: ('0x' + log.topics[3].slice(-40)).toLowerCase(),
+    tokenIn: ('0x' + log.data.slice(26, 66)).toLowerCase(), tokenOut: ('0x' + log.data.slice(90, 130)).toLowerCase(), spent: word(log.data, 2), recv: word(log.data, 3)};
+}
+const tokenOf = a => { const t = TOKENS[a]; return t ? {symbol: t[0], decimals: t[1]} : null; };
+const units = (raw, decimals) => Number(raw) / 10 ** decimals;
+function tipOf(tx, rc, base) {
+  const price = n(rc.effectiveGasPrice);
+  const bid = tx.maxPriorityFeePerGas != null ? n(tx.maxPriorityFeePerGas) : Math.max(0, n(tx.gasPrice) - base);
+  return Math.min(bid, price);
+}
+
+async function lookup(input, {nodes = PUBLIC_NODES, fetchImpl = fetch, now = Date.now} = {}) {
+  const hash = parseHash(input);
+  if (!hash) throw new Error('找不到交易雜湊（0x 開頭、64 個十六進位字元）');
+  const counters = {node: 0, binance: 0}, rpc = client(nodes, fetchImpl, counters);
+  const [tx, rc] = await rpc([['eth_getTransactionByHash', [hash]], ['eth_getTransactionReceipt', [hash]]]);
+  if (!tx || !rc) throw new Error('鏈上找不到這筆交易（還沒上鏈，或雜湊貼錯）');
+  const B = n(rc.blockNumber), index = n(rc.transactionIndex), custody = (tx.to ?? '').toLowerCase();
+  const [blk] = await rpc([['eth_getBlockByNumber', [rc.blockNumber, true]]]);
+  const time = n(blk.timestamp) * 1000, base = n(blk.baseFeePerGas);
+  const gasUsed = n(rc.gasUsed), gasPrice = n(rc.effectiveGasPrice), tip = tipOf(tx, rc, base);
+  const result = {hash, block: B, index, blockSize: blk.transactions.length, time, success: rc.status === '0x1', gasUsed, gasPriceWei: gasPrice, tipWei: tip,
+    feeEth: gasUsed * gasPrice / 1e18, counters};
+  // 成交事件靠形狀認：收單合約自己發的、三個索引欄位（第二個是送單錢包）、五個資料欄位。
+  // 事件的簽名雜湊不寫在這個檔裡，查溢價時用這筆交易自己那一筆事件的。
+  const log = (rc.logs ?? []).find(l => l.address.toLowerCase() === custody && l.topics.length === 4 && l.data.length === 2 + 64 * 5
+    && ('0x' + l.topics[2].slice(-40)).toLowerCase() === tx.from.toLowerCase());
+  // 手續費一律用當下的 ETH 價折成 U。
+  const usdc = await series(fetchImpl, counters, 'USDCUSDT', '1m', time - 12 * 60e3, Math.min(now(), time + 12 * 60e3));
+  const eth = await series(fetchImpl, counters, 'ETHUSDT', '1s', time - 31e3, Math.min(now(), time + 31e3));
+  const u = t => at(usdc, t) ?? 1, ethAt = (at(eth, time) ?? NaN) / u(time);
+  Object.assign(result, {ethUsd: ethAt, feeUsd: result.feeEth * ethAt, tipUsd: gasUsed * tip / 1e18 * ethAt});
+  if (!log) {
+    result.kind = rc.status === '0x1' ? 'no_fill' : 'failed';
+    result.earlyExit = rc.status !== '0x1' && gasUsed < 70000;
+    return result;
+  }
+  const fill = decodeFill(log), I = tokenOf(fill.tokenIn), O = tokenOf(fill.tokenOut);
+  result.kind = 'fill'; result.venue = fill.venue; result.family = FAMILY.get(fill.venue) ?? '流動池';
+  if (!I || !O) { result.unknownToken = !I ? fill.tokenIn : fill.tokenOut; return result; }
+  const spent = units(fill.spent, I.decimals), got = units(fill.recv, O.decimals);
+  Object.assign(result, {input: I.symbol, output: O.symbol, spent, received: got});
+
+  const sec = new Map([['ETHUSDT', eth]]);
+  const need = async (symbol, from, to) => { if (!symbol || symbol === 'USDT') return; const have = sec.get(symbol);
+    if (have && have.length && have[0][0] <= from + 1000 && have[have.length - 1][0] >= Math.min(to, now() - 3000) - 1000) return;
+    sec.set(symbol, await series(fetchImpl, counters, symbol, '1s', from, Math.min(now(), to))); };
+  const hasWbtc = I.symbol === 'WBTC' || O.symbol === 'WBTC';
+  let premAt = () => 0;
+  const raw = (symbol, t) => { const s = binanceSymbol(symbol); if (!s) return 1; if (s === 'USDT') return 1 / u(t); const p = at(sec.get(s) ?? [], t); return p === null ? null : p / u(t); };
+  const price = (symbol, t) => { const p = raw(symbol, t); return p === null ? null : symbol === 'WBTC' ? p * (1 + premAt(t) / 1e4) : p; };
+
+  if (hasWbtc) {
+    // 前後 10 分鐘我們自己在一般池的 WBTC 成交，買賣各自加權後取中間。
+    const span = 2700, head = n((await rpc([['eth_blockNumber', []]]))[0]);
+    const logs = [];
+    for (let s = B - span; s <= Math.min(head, B + span); s += 2000) {
+      const [l] = await rpc([['eth_getLogs', [{address: custody, topics: [log.topics[0]], fromBlock: hex(s), toBlock: hex(Math.min(head, B + span, s + 1999))}]]]);
+      logs.push(...l);
+    }
+    const wb = logs.filter(l => l.topics.length === 4 && l.data.length === 2 + 64 * 5).map(decodeFill).map(f => ({f, i: tokenOf(f.tokenIn), o: tokenOf(f.tokenOut)}))
+      .filter(x => x.i && x.o && (x.i.symbol === 'WBTC') !== (x.o.symbol === 'WBTC'));
+    const blocks = [...new Set(wb.map(x => x.f.block))];
+    const heads = await rpc(blocks.map(b => ['eth_getBlockByNumber', [hex(b), false]]));
+    const when = new Map(blocks.map((b, k) => [b, n(heads[k].timestamp) * 1000]));
+    await need('BTCUSDT', time - 11 * 60e3, time + 11 * 60e3);
+    if (wb.some(x => x.i.symbol === 'WETH' || x.o.symbol === 'WETH')) await need('ETHUSDT', time - 11 * 60e3, time + 11 * 60e3);
+    const trades = wb.map(({f, i, o}) => { const t = when.get(f.block), buy = o.symbol === 'WBTC', other = buy ? i : o, b = at(sec.get('BTCUSDT'), t);
+      return {time: t, buy, wbtc: units(buy ? f.recv : f.spent, 8), usd: PREMIUM_LEGS.has(other.symbol) ? units(buy ? f.spent : f.recv, other.decimals) * (raw(other.symbol, t) ?? 0) : 0,
+        btc: b === null ? 0 : b / u(t), skip: FAMILY.has(f.venue)}; });
+    const prem = wbtcPremium(trades, null);
+    const bp = prem(time);
+    result.wbtcPremiumBp = bp; result.wbtcPremiumNear = prem.near(time); result.wbtcTrades = prem.rows;
+    result.wbtcPremiumSettled = now() >= time + 10 * 60e3;
+    premAt = t => { const v = prem(t); return v === null ? 0 : v; };
+  }
+  await need(binanceSymbol(I.symbol), time - 31e3, time + 31e3);
+  await need(binanceSymbol(O.symbol), time - 31e3, time + 31e3);
+  const pI = price(I.symbol, time);
+  result.notionalUsd = pI === null ? null : spent * pI;
+  result.marks = HORIZONS.map(h => { const t = time + h * 1000; if (t > now() - 2000) return {seconds: h, gross: null, net: null};
+    const a = price(I.symbol, t), b = price(O.symbol, t); if (a === null || b === null) return {seconds: h, gross: null, net: null};
+    const gross = got * b - spent * a; return {seconds: h, gross, net: gross - result.feeUsd}; });
+  result.unpriced = [I.symbol, O.symbol].filter(s => price(s, time) === null);
+
+  // 同區塊裡還有誰動了同一個池（看這筆交易裡發事件的池位址）。
+  const known = new Set([custody, fill.tokenIn, fill.tokenOut]);
+  // 多個池共用的合約（Uniswap V4 的 PoolManager、WOO 的主合約）不看：別人動的多半是別的池。
+  const pools = [...new Set((rc.logs ?? []).map(l => l.address.toLowerCase()).filter(a => !known.has(a) && !SHARED.has(a)))];
+  if (pools.length) {
+    const [same] = await rpc([['eth_getLogs', [{address: pools, fromBlock: hex(B), toBlock: hex(B)}]]]);
+    const idx = [...new Set(same.map(l => n(l.transactionIndex)).filter(k => k !== index))].sort((a, b) => a - b);
+    result.sameBlock = idx.map(k => { const t = blk.transactions[k]; return {index: k, before: k < index, tipWei: t.maxPriorityFeePerGas != null ? Math.min(n(t.maxPriorityFeePerGas), Math.max(0, n(t.maxFeePerGas) - base)) : Math.max(0, n(t.gasPrice) - base),
+      ours: (t.to ?? '').toLowerCase() === custody}; });
+  }
+  return result;
+}
+
+const f = (x, d = 3) => x === null || x === undefined || Number.isNaN(x) ? '—' : (x >= 0 ? '+' : '') + x.toFixed(d);
+const amount = x => x >= 1000 ? x.toLocaleString('en-US', {maximumFractionDigits: 2}) : x >= 1 ? x.toFixed(4) : x.toPrecision(4);
+const taiwan = ms => new Date(ms + 8 * 3600e3).toISOString().slice(5, 19).replace('T', ' ');
+
+// 給手機看的幾行字。
+function summary(r) {
+  const lines = [];
+  const where = `${taiwan(r.time)}｜區塊內第 ${r.index} 筆（共 ${r.blockSize} 筆）`;
+  if (r.kind !== 'fill') {
+    lines.push(r.kind === 'failed' ? `失敗${r.earlyExit ? '（早期界線擋下）' : ''}` : '上鏈成功但沒有成交事件（不是保管合約的訂單？）');
+    lines.push(where);
+    lines.push(`手續費 ${r.feeUsd.toFixed(4)} U（gas ${r.gasUsed.toLocaleString('en-US')}，小費 ${(r.tipWei / 1e6).toFixed(1)}M）`);
+    return lines;
+  }
+  lines.push(`${r.family}｜${r.input ?? '?'}→${r.output ?? '?'}｜成交`);
+  lines.push(where);
+  if (r.unknownToken) { lines.push(`不認得的代幣 ${r.unknownToken}，無法估值`); return lines; }
+  lines.push(`付 ${amount(r.spent)} ${r.input}，收 ${amount(r.received)} ${r.output}${r.notionalUsd === null ? '' : `（約 ${r.notionalUsd.toFixed(0)} U）`}`);
+  const m = Object.fromEntries(r.marks.map(x => [x.seconds, x]));
+  lines.push(`損益（扣手續費）：當下 ${f(m[0].net)}｜5 秒 ${f(m[5].net)}｜30 秒 ${f(m[30].net)} U`);
+  lines.push(`手續費 ${r.feeUsd.toFixed(4)} U（其中小費 ${r.tipUsd.toFixed(4)} U，${(r.tipWei / 1e6).toFixed(1)}M；gas ${r.gasUsed.toLocaleString('en-US')}）`);
+  if (r.sameBlock) {
+    const before = r.sameBlock.filter(x => x.before && !x.ours), after = r.sameBlock.filter(x => !x.before && !x.ours);
+    const tips = list => list.map(x => (x.tipWei / 1e6).toFixed(1) + 'M').join('、');
+    lines.push(before.length || after.length ? `同區塊動到同一個池：前面 ${before.length} 筆${before.length ? `（小費 ${tips(before)}）` : ''}、後面 ${after.length} 筆${after.length ? `（小費 ${tips(after)}）` : ''}` : '同區塊沒有別人動這個池');
+  }
+  if (r.wbtcPremiumBp !== undefined) lines.push(r.wbtcPremiumBp === null ? 'WBTC 溢價資料不足（前後沒有足夠的買賣成交），WBTC 以幣安 BTC 原價估，數字僅供參考'
+    : `WBTC 溢價 ${r.wbtcPremiumBp.toFixed(2)}bp${r.wbtcPremiumNear ? '' : '（10 分鐘內成交不足，已放寬範圍）'}${r.wbtcPremiumSettled ? '' : '；成交後未滿 10 分鐘，數字還會微調'}`);
+  if (r.unpriced?.length) lines.push(`幣安沒有 ${r.unpriced.join('、')} 的行情，無法估值`);
+  return lines;
+}
+
+const $ = id => document.getElementById(id);
+const store = { get(k) { try { return localStorage.getItem(k); } catch { return null; } }, set(k, v) { try { v === null ? localStorage.removeItem(k) : localStorage.setItem(k, v); } catch {} } };
+const el = (tag, attrs = {}, kids = []) => { const e = document.createElement(tag); for (const [k, v] of Object.entries(attrs)) k === 'text' ? e.textContent = v : e.setAttribute(k, v); for (const c of kids) e.append(c); return e; };
+const signed = x => x === null || x === undefined || Number.isNaN(x) ? '—' : (x >= 0 ? '+' : '') + x.toFixed(3);
+const tone = x => x === null || x === undefined ? '' : x >= 0 ? 'up' : 'down';
+
+function nodes() { const own = store.get('node'); return own ? [own, ...PUBLIC_NODES] : PUBLIC_NODES; }
+function nodeState() { $('nodeState').textContent = store.get('node') ? '目前：使用自訂節點（讀不到時退回公共節點）' : '目前：公共節點'; }
+function recent() { try { return JSON.parse(store.get('recent') ?? '[]'); } catch { return []; } }
+function remember(hash, line) { const list = [{hash, line}, ...recent().filter(x => x.hash !== hash)].slice(0, 8); store.set('recent', JSON.stringify(list)); drawRecent(); }
+function drawRecent() {
+  const list = recent(), box = $('recent'); box.replaceChildren(); box.hidden = !list.length;
+  if (!list.length) return;
+  box.append(el('div', {class: 'dim', text: '最近查詢'}));
+  for (const x of list) { const b = el('button', {text: `${x.hash.slice(0, 10)}… ${x.line}`}); b.addEventListener('click', () => run(x.hash)); box.append(b); }
+}
+
+function draw(r) {
+  const lines = summary(r), card = el('div', {class: 'card'});
+  card.append(el('div', {class: 'head', text: lines[0]}), el('div', {class: 'dim', text: lines[1]}));
+  if (r.kind === 'fill' && r.marks) {
+    const grid = el('div', {class: 'marks'});
+    for (const [m, label] of r.marks.map((m, k) => [m, ['當下', '5 秒後', '30 秒後'][k]])) grid.append(el('div', {class: 'mark'}, [el('span', {class: 'dim', text: label}), el('b', {class: tone(m.net), text: signed(m.net)})]));
+    card.append(grid, el('div', {class: 'dim', text: '損益已扣手續費，單位 U'}));
+  }
+  const rest = lines.slice(2).filter(l => !l.startsWith('損益（扣手續費）'));
+  if (rest.length) card.append(el('ul', {}, rest.map(l => el('li', {text: l}))));
+  card.append(el('p', {class: 'dim'}, [el('a', {href: 'https://arbiscan.io/tx/' + r.hash, text: '在 Arbiscan 看這筆'}), document.createTextNode(`　節點 ${r.counters.node} 次、幣安 ${r.counters.binance} 次`)]));
+  $('out').replaceChildren(card);
+  const m0 = r.marks?.[0]?.net;
+  remember(r.hash, r.kind === 'fill' ? `${r.input ?? '?'}→${r.output ?? '?'} 當下 ${signed(m0)}` : '失敗');
+}
+
+let busy = false;
+async function run(text) {
+  if (busy) return;
+  const hash = parseHash(text);
+  if (!hash) { $('out').replaceChildren(el('div', {class: 'card err', text: '找不到交易雜湊：請貼上 0x 開頭的 66 個字元，或 Arbiscan 的交易網址。'})); return; }
+  busy = true; $('go').disabled = $('paste').disabled = true; $('input').value = hash;
+  $('out').replaceChildren(el('div', {class: 'card dim', text: '查詢中…'}));
+  try { draw(await lookup(hash, {nodes: nodes()})); }
+  catch (e) { $('out').replaceChildren(el('div', {class: 'card err', text: '查不到：' + String(e.message ?? e).replace(/https?:\/\/\S+/g, '[節點]')})); }
+  finally { busy = false; $('go').disabled = $('paste').disabled = false; }
+}
+
+$('go').addEventListener('click', () => run($('input').value));
+$('paste').addEventListener('click', async () => { try { const t = await navigator.clipboard.readText(); $('input').value = t; run(t); } catch { $('out').replaceChildren(el('div', {class: 'card dim', text: '這個瀏覽器不讓網頁讀剪貼簿：請長按上面的框貼上，再按「查詢」。'})); } });
+$('save').addEventListener('click', () => { const v = $('node').value.trim(); if (/^https:\/\/\S+$/.test(v)) { store.set('node', v); $('node').value = ''; } nodeState(); });
+$('clear').addEventListener('click', () => { store.set('node', null); $('node').value = ''; nodeState(); });
+nodeState(); drawRecent();
+// 網址後面帶 #0x… 就直接查（給 iPhone 捷徑用）。
+const fromHash = () => { const h = parseHash(decodeURIComponent(location.hash)); if (h) run(h); };
+addEventListener('hashchange', fromHash); fromHash();
+</script>
+</body>
+</html>
