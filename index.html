@@ -30,7 +30,7 @@
   .mark b { display: block; font-size: 20px; font-variant-numeric: tabular-nums; }
   .up { color: var(--up); } .down { color: var(--down); }
   ul { margin: 6px 0 0; padding-left: 18px; font-size: 14px; }
-  li { margin: 3px 0; }
+  li { margin: 3px 0; overflow-wrap: anywhere; }
   a { color: var(--accent); }
   .err { color: var(--down); }
   details summary { color: var(--dim); font-size: 14px; }
@@ -66,6 +66,7 @@
     <details>
       <summary>設定：自訂節點</summary>
       <p class="dim">有填自訂節點（例如 Chainstack）就一律先用它，公共節點當備援；沒填就只用公共節點，報表的下單數、手續費、淨值會算不出來。用量：一般單筆約 5 次、WBTC 的單約 60 次、一份報表約 100～250 次（1 小時約 100、24 小時約 250；期間有補過以太幣會再多一些）。網址只存在這支手機的瀏覽器裡，不會傳到別處。</p>
+      <p class="dim">報表上面的「特殊池狀態」讀近 24 小時的池子成交事件：有填自訂節點時跟其他讀取一樣先用它，每份報表約多 60 次（它一次只給幾千個區塊）；沒填時向公共節點讀，約 6 次。</p>
       <input type="password" id="node" placeholder="https://…" autocapitalize="off" autocorrect="off" spellcheck="false">
       <div class="row"><button id="save" class="plain">儲存</button><button id="clear" class="plain">清除</button></div>
       <p class="dim" id="nodeState"></p>
@@ -80,6 +81,7 @@
 // 估值方式照收益報表：USDC 計價；USDC／USDCE／USDG／DAI 當 1；USDT0＝1/USDCUSDT；
 // 其餘＝幣安 TOKENUSDT／USDCUSDT；WBTC＝BTCUSDT×（1＋成交前後 10 分鐘一般池成交的鏈上溢價）。
 // 這個檔不含任何能指認特定合約的東西：收單合約的位址與事件簽名都取自被查的那筆交易本身。
+// 內建的位址只有公開的代幣、報價型的池（WOO、Metric、DODO）與它們自己的工廠、預言機、經營者。
 
 const PUBLIC_NODES = ['https://arb1.arbitrum.io/rpc', 'https://arbitrum-one-rpc.publicnode.com'];
 const BINANCE = 'https://data-api.binance.vision/api/v3/klines';
@@ -151,7 +153,8 @@ function client(nodes, fetchImpl, counters) {
   // nodes：{public: [...], custom: 自訂節點或 null}。有填自訂節點就一律先問它，公共節點當備援；
   // 沒填就只用公共節點（舊區塊的狀態公共節點不給）。一次請求最多 20 個呼叫，不回或回錯就換下一個。
   const list = Array.isArray(nodes) ? {public: nodes, custom: null} : nodes;
-  const order = () => list.custom ? [list.custom, ...list.public] : list.public;
+  // publicFirst：讀大範圍事件用。公共節點一次給到十萬個區塊，付費節點通常只給幾千個；先問公共節點，請求數少一個量級。
+  const order = publicFirst => !list.custom ? list.public : publicFirst ? [...list.public, list.custom] : [list.custom, ...list.public];
   const post = async (url, calls) => {
     const r = await fetchImpl(url, {method: 'POST', headers: {'content-type': 'application/json'},
       body: JSON.stringify(calls.map(([m, p], i) => ({jsonrpc: '2.0', id: i + 1, method: m, params: p})))});
@@ -159,13 +162,13 @@ function client(nodes, fetchImpl, counters) {
     if (!Array.isArray(j)) throw new Error('bad response');
     return j.sort((a, b) => a.id - b.id).map(x => { if (x.error) throw new Error('call error'); return x.result; });
   };
-  return async (calls, {state = false} = {}) => {
+  const call = async (calls, {state = false, publicFirst = false, rounds = 3} = {}) => {
     const out = [];
     for (let i = 0; i < calls.length; i += 20) {
       const part = calls.slice(i, i + 20); let done = false;
-      for (let tries = 0; tries < 3 && !done; tries++) {
+      for (let tries = 0; tries < rounds && !done; tries++) {
         if (tries) await pause(500 * tries);
-        for (const url of order()) {
+        for (const url of order(publicFirst)) {
           try { out.push(...await post(url, part)); counters[url === list.custom ? 'own' : 'node'] += part.length; done = true; break; } catch {}
         }
       }
@@ -173,6 +176,8 @@ function client(nodes, fetchImpl, counters) {
     }
     return out;
   };
+  call.custom = !!list.custom;   // 有沒有填自訂節點
+  return call;
 }
 
 // 幣安每秒（或每分鐘）收盤：[開始時間, 收盤]，照時間排序。
@@ -411,12 +416,19 @@ async function report({contract, topic, hours = 1, nodes = PUBLIC_NODES, fetchIm
   const t1 = n((await rpc([['eth_getBlockByNumber', [hex(head), false]]]))[0].timestamp) * 1000;
   const from = fromBlock ?? await blockAtTime(rpc, head, t1, t1 - hours * 3600e3);
   const t0 = n((await rpc([['eth_getBlockByNumber', [hex(from), false]]]))[0].timestamp) * 1000;
+  // 特殊池狀態：一律回看約 24 小時（報表區間比較短時，照這段的出塊速度往前推），和報表同時跑；它失敗不影響報表。
+  const status = (async () => {
+    const back = hours >= STATUS_HOURS || head <= from ? from : Math.max(1, head - Math.ceil((head - from) * STATUS_HOURS * 3600e3 / Math.max(1, t1 - t0)));
+    const start = back === from ? t0 : n((await rpc([['eth_getBlockByNumber', [hex(back), false]]]))[0].timestamp) * 1000;
+    return poolStatus({rpc, custody: contract, from: back, to: head, t0: start, t1, stateBlock: toBlock === undefined ? 'latest' : hex(head)});
+  })().catch(e => ({error: String(e.message ?? e)}));
   progress('讀成交紀錄');
   const starts = []; for (let s = from; s <= head; s += 5000) starts.push(s);
   const logs = (await together(starts, 4, async s => (await rpc([['eth_getLogs', [{address: contract, topics: [topic], fromBlock: hex(s), toBlock: hex(Math.min(head, s + 4999))}]]]))[0])).flat();
   const fills = logs.filter(l => l.topics.length === 4 && l.data.length === 2 + 64 * 5).map(l => ({...decodeFill(l), sender: ('0x' + l.topics[2].slice(-40)).toLowerCase()}));
   // 成交時間：節點回的紀錄通常自帶區塊時間；沒帶的才另外讀區塊。
-  const when = new Map(); for (const l of logs) if (l.blockTimestamp) when.set(n(l.blockNumber), n(l.blockTimestamp) * 1000);
+  // （公共節點有這個欄位但填 0，那種也當成沒帶。）
+  const when = new Map(); for (const l of logs) if (n(l.blockTimestamp) > 0) when.set(n(l.blockNumber), n(l.blockTimestamp) * 1000);
   const blocks = [...new Set(fills.map(f => f.block))].filter(b => !when.has(b));
   if (blocks.length) { progress(`讀 ${blocks.length} 個區塊的時間`); const heads = await rpc(blocks.map(b => ['eth_getBlockByNumber', [hex(b), false]])); blocks.forEach((b, k) => when.set(b, n(heads[k].timestamp) * 1000)); }
   for (const f of fills) { f.time = when.get(f.block); f.I = tokenOf(f.tokenIn); f.O = tokenOf(f.tokenOut); }
@@ -494,7 +506,167 @@ async function report({contract, topic, hours = 1, nodes = PUBLIC_NODES, fetchIm
       Object.assign(result, {nav0, nav1, holdings: holdings.map(h => ({...h, share: h.usd / nav1}))});
     } catch (e) { result.navError = String(e.message ?? e); }
   }
+  result.status = await status;
   return result;
+}
+
+// ---------- 特殊池狀態 ----------
+// 報價型的池（WOO、Metric、DODO）會被對方關掉、搬走或換掉報價合約。這一段只讀鏈上公開資料，列出：
+//   1. 池子一直有成交、我們卻很久沒成交（從我們在那個池最後一筆成交算起，池子又成交了 QUIET_RUN 筆以上）；
+//   2. Metric 的池換了報價合約（附更換時間，以及之後我們與池子各成交幾筆）；
+//   3. DODO 的池關閉（LP 費 100%）、資金被抽空，或已知停用的池恢復；
+//   4. WOO 某個幣停用或恢復、WOO 換了預言機；
+//   5. DODO 經營者開了新池。
+// 我們的成交是從池子自己的成交事件裡認的（事件裡有收單合約的位址）；收單合約的位址不會送給公共節點。
+const POOL_PAIRS = {
+  '0x605aaa1c40281d238781d2960c57a3053b1ad64c': 'USDC/USDT0', '0x2b4a9de7bdaffea997f5e12d0ebbffddf6aea3d3': 'WETH/USDC', '0x58c3812d0ea6691809e5673840f161450a9c277e': 'WETH/USDC',
+  '0xea8c5250d5a5b0e96942ca949ffb81729f2df4a8': 'WBTC/USDC', '0x28f98cba065b1ee558e081a848296b64df2097ce': 'WETH/USDT0', '0x9e9530481c86860453cca2046c6bc77e95e15ef3': 'WBTC/USDT0',
+  '0x1666ea6e83bcc3473111732ef086ba47e6eddeb7': 'WETH/USDC', '0x2e50e3e18c19c7d80b81888a961a13aee49b962e': 'USDT0/USDC', '0x8f11519f4f7c498e1f940b9de187d9c390321016': 'WETH/USDT0',
+  '0x0d32a3bb04e8ff29f0974c9d3f3d85012a0b5d14': 'WBTC/USDC', '0x716aa091d30a88a3e1874d56e99fbf1487cbc65a': 'ARB/USDC', '0x436867ddd22eea22db964b86db09c9432a4f4328': 'ARB/WETH',
+  '0x9403669fe793fa763ffb7470dc1269a82021c9bc': 'ARB/USDC', '0x391f6cb6a6fec5956874633ade7b6cb55dc2865e': 'USDCE/USDC', '0x1d8b67a2dd23322da1d3c8dab98dc80219762672': 'WBTC/USDC',
+};
+// DODO 的池裡，計價幣（後面那個）不是 6 位小數穩定幣的只有這一個。
+const DODO_QUOTE_DECIMALS = {'0x436867ddd22eea22db964b86db09c9432a4f4328': 18};
+// 2026-12-28 查證時就已經停用的：不當成新的異常，只列在「已知停用」；它們恢復時才列出來。
+const KNOWN_STOPPED = {'0x1666ea6e83bcc3473111732ef086ba47e6eddeb7': 'closed', '0x0d32a3bb04e8ff29f0974c9d3f3d85012a0b5d14': 'empty', WETH: 'off'};
+const WOO_POOL = '0x5520385bfcf07ec87c4c53a7d8d65595dff69fa4', WOO_ORACLE = '0xf9b0c8ee13ae2fc0665764ecbdb417685dea8081';
+const WOO_BASES = ['0x82af49447d8a07e3bd95bd0d56f35241523fbab1', '0x2f2a2543b76a4166549f7aab2e75bef0aefc5b0f', '0x912ce59144191c1204e64559fe8253a0e49e6548', '0xfd086bc7cd5c481dcc9c85ebe478a1c0b69fcbb9'];
+const DODO_FACTORY = '0xa6cf3d163358af376ec5e8b7cc5e102a05fde63d', DODO_OPERATOR = '0x995be1ca945174d5ba75410c1e658a41eb13a2fa';
+const MULTICALL = '0xca11bde05977b3631167028862be2a173976ca11';
+const EVENT = {
+  metric: '0x9734819749a91fc3be03ea83205f924ee08479bd3f0da48efc91d94d050cac1e',   // Swap(address,address,uint256,uint256,uint256)
+  dodo: '0xc2c0245e056d5fb095f04cd6373bc770802ebd1e6c918eb78fdef843cdb37b0f',     // DODOSwap(address,address,uint256,uint256,address,address)
+  woo: '0x0e8e403c2d36126272b08c75823e988381d9dc47f2f0a9a080d95f891d95c469',      // WooSwap(address,address,uint256,uint256,address,address,address,uint256,uint256)
+  quoter: '0xb266add5f3044b17d27db796af992cecbe413921b4e8aaaee03c719e16b9806a',   // Metric 的池換報價合約；第一個索引欄位是新的報價合約
+  created: '0x8494fe594cd5087021d4b11758a2bbc7be28a430e94f2b268d668e5991ed3b8a',  // DODO 工廠建池；資料＝兩個幣、建立者、池
+};
+// 「池子一直有成交、我們卻沒成交」的門檻：從我們最後一筆成交算起，池子又成交了幾筆才列出來。
+// 12-24～12-28 四天的實際資料，正常運作時這個數字最大是：Metric WETH/USDC 266，其他 Metric、WOO、DODO 的池都在 100 以下；
+// 我們成交占比高的兩個池（DODO 新的 WBTC/USDC 最大 23、WOO WBTC/USDC 最大 44）另外用比較低的門檻，停單時比較早看得到。
+const QUIET_RUN = 300, STATUS_HOURS = 24;
+const QUIET_RUN_FOR = {'0x1d8b67a2dd23322da1d3c8dab98dc80219762672': 100, 'WOO WBTC/USDC': 100};
+const STABLE = new Set([...USDC_PAR, 'USDT0']);
+const stablePair = pair => pair.split('/').every(s => STABLE.has(s));
+const count = x => x.toLocaleString('en-US');
+
+// Multicall3 的 aggregate3：很多個唯讀呼叫併成一次。calls：[[位址, 呼叫資料]]；回 [{ok, data}]（data 不含 0x）。
+function packCalls(calls) {
+  const w = x => x.toString(16).padStart(64, '0'), bodies = calls.map(([to, data]) => { const d = data.slice(2), len = d.length / 2;
+    return w(BigInt(to)) + w(1n) + w(96n) + w(BigInt(len)) + d.padEnd(Math.ceil(len / 32) * 64, '0'); });
+  let at = 32 * calls.length; const offsets = bodies.map(b => { const here = at; at += b.length / 2; return w(BigInt(here)); });
+  return '0x82ad56cb' + w(32n) + w(BigInt(calls.length)) + offsets.join('') + bodies.join('');
+}
+function unpackCalls(result, expected) {
+  const d = result.slice(2), num = at => Number(BigInt('0x' + d.slice(at * 2, at * 2 + 64))), base = num(0), size = num(base);
+  if (size !== expected) throw new Error('bad multicall answer');
+  return Array.from({length: size}, (_, k) => { const item = base + 32 + num(base + 32 + 32 * k), ok = num(item) === 1, bytes = item + num(item + 32), len = num(bytes);
+    return {ok, data: d.slice((bytes + 32) * 2, (bytes + 32 + len) * 2)}; });
+}
+
+// 大範圍事件。有填自訂節點：照平常的節點順序（自訂節點優先、公共節點備援），每次五千個區塊（付費節點不收更大的範圍）。
+// 沒填：向公共節點一次要九萬個區塊（只試一輪），不行才退回每次五千個區塊。
+async function wideLogs(rpc, filter, from, to) {
+  const read = (size, options) => { const parts = []; for (let b = from; b <= to; b += size) parts.push([b, Math.min(to, b + size - 1)]);
+    return together(parts, 4, async ([a, b]) => (await rpc([['eth_getLogs', [{...filter, fromBlock: hex(a), toBlock: hex(b)}]]], options))[0]); };
+  if (rpc.custom) return (await read(5000)).flat();
+  try { return (await read(90000, {publicFirst: true, rounds: 1})).flat(); } catch { return (await read(5000)).flat(); }
+}
+
+// 特殊池狀態。custody：收單合約位址（只在本機比對用）；from～to：要看的區塊範圍；stateBlock：讀現況的區塊（'latest' 或十六進位）。
+async function poolStatus({rpc, custody, from, to, t0, t1, stateBlock = 'latest'}) {
+  const pools = Object.keys(POOL_PAIRS), mine = '0'.repeat(24) + custody.slice(2).toLowerCase();
+  const mentions = l => l.topics.some(t => t.slice(2) === mine) || (l.data.length - 2) % 64 === 0 && (l.data.slice(2).match(/.{64}/g) ?? []).includes(mine);
+  const out = {from, to, t0, t1, hours: (t1 - t0) / 3.6e6, alerts: [], known: [], problems: []};
+  const [logs, state] = await Promise.all([
+    wideLogs(rpc, {address: [...pools, WOO_POOL, DODO_FACTORY], topics: [Object.values(EVENT)]}, from, to).catch(() => null),
+    (async () => { const calls = [];
+      for (const p of QUOTED.DODO) calls.push([p, '0xab44a7a3'], [p, '0x36223ce9'], [p, '0xf811d692']);   // _LP_FEE_RATE_()、getVaultReserve()、_I_()
+      calls.push([WOO_POOL, '0xbc8530f9']);                                                                  // wooracle()
+      for (const t of WOO_BASES) calls.push([WOO_ORACLE, '0x31e658a5' + t.slice(2).padStart(64, '0')]);     // state(address)
+      return unpackCalls((await rpc([['eth_call', [{to: MULTICALL, data: packCalls(calls)}, stateBlock]]], {state: stateBlock !== 'latest'}))[0], calls.length); })().catch(() => null),
+  ]);
+
+  if (logs === null) out.problems.push('「有成交量但我們沒成交」「換報價合約」「開新池」（池子的成交事件讀不到）');
+  else {
+    const blockOf = l => n(l.blockNumber), label = new Map(), events = new Map(), changes = new Map(), created = [];
+    const note = (key, text, l) => { label.set(key, text); const list = events.get(key) ?? []; list.push({block: blockOf(l), ours: mentions(l), log: l}); events.set(key, list); };
+    for (const l of logs) {
+      const address = l.address.toLowerCase(), topic = l.topics[0];
+      if (address === DODO_FACTORY) { if (topic === EVENT.created && l.data.length === 2 + 64 * 4) created.push(l); continue; }
+      if (address === WOO_POOL) {
+        if (topic !== EVENT.woo || l.topics.length !== 4) continue;
+        const a = tokenOf('0x' + l.topics[1].slice(26)), b = tokenOf('0x' + l.topics[2].slice(26)); if (!a || !b) continue;
+        const pair = pairName(a.symbol, b.symbol); if (!stablePair(pair)) note('WOO ' + pair, 'WOO ' + pair, l);
+        continue;
+      }
+      const family = FAMILY.get(address); if (!family) continue;
+      const name = `${family} ${POOL_PAIRS[address]}（${address.slice(0, 6)}）`;
+      if (topic === EVENT.quoter) changes.set(address, {name, log: l});   // 留最後一次
+      else if (topic === (family === 'Metric' ? EVENT.metric : EVENT.dodo) && !stablePair(POOL_PAIRS[address])) note(address, name, l);
+    }
+    const findings = [];
+    for (const [key, list] of events) {
+      let last = null; for (const e of list) if (e.ours) last = e;
+      findings.push({key, name: label.get(key), list, last, after: last ? list.filter(e => e.block > last.block).length : list.length});
+    }
+    // 換過報價合約、而且換了之後我們就沒成交過的池，「換報價合約」那一行已經說了，不重複列。
+    const quiet = findings.filter(f => { const change = changes.get(f.key); return f.after >= (QUIET_RUN_FOR[f.key] ?? QUIET_RUN) && !(change && !(f.last && f.last.block > blockOf(change.log))); });
+    const fresh = created.map(l => { const field = k => '0x' + l.data.slice(2 + 64 * k + 24, 2 + 64 * (k + 1)).toLowerCase(); return {log: l, base: field(0), quote: field(1), creator: field(2), pool: field(3)}; })
+      .filter(c => c.creator === DODO_OPERATOR && !FAMILY.has(c.pool));
+    // 要顯示時間的只有會列出來的那幾筆：節點回的紀錄有的自帶區塊時間，沒帶（或填 0）的才另外讀那幾個區塊。
+    const shown = [...[...changes.values()].map(c => c.log), ...quiet.filter(f => f.last).map(f => f.last.log), ...fresh.map(c => c.log)], timed = new Map();
+    const missing = [...new Set(shown.filter(l => !(n(l.blockTimestamp) > 0)).map(blockOf))];
+    if (missing.length) { try { const heads = await rpc(missing.map(b => ['eth_getBlockByNumber', [hex(b), false]])); missing.forEach((b, k) => timed.set(b, n(heads[k].timestamp) * 1000)); } catch {} }
+    const when = l => { const t = n(l.blockTimestamp) > 0 ? n(l.blockTimestamp) * 1000 : timed.get(blockOf(l)); return t ? taiwan(t).slice(0, 11) : `區塊 ${blockOf(l)}`; };
+    for (const [address, c] of changes) {
+      const list = events.get(address) ?? [], at = blockOf(c.log), ours = list.filter(e => e.block > at && e.ours).length, all = list.filter(e => e.block > at).length;
+      out.alerts.push({kind: 'quoter', pool: address, text: `${c.name}：報價合約在 ${when(c.log)} 被更換；之後我們成交 ${count(ours)} 筆、池子成交 ${count(all)} 筆`});
+    }
+    for (const f of quiet) out.alerts.push({kind: 'quiet', pool: f.key, text: f.last ? `${f.name}：我們最後成交 ${when(f.last.log)}，之後池子成交 ${count(f.after)} 筆`
+      : `${f.name}：近 ${out.hours.toFixed(1)} 小時我們成交 0 筆，池子成交 ${count(f.after)} 筆`});
+    for (const c of fresh) out.alerts.push({kind: 'created', pool: c.pool, text: `DODO 經營者在 ${when(c.log)} 開了新池 ${tokenOf(c.base)?.symbol ?? c.base}/${tokenOf(c.quote)?.symbol ?? c.quote}：${c.pool}`});
+    out.pools = findings.map(f => ({name: f.name, trades: f.list.length, ours: f.list.filter(e => e.ours).length, after: f.after})).sort((a, b) => b.trades - a.trades);
+  }
+
+  if (state === null) out.problems.push('「DODO 關閉／抽空」「WOO 停用」（現況讀不到）');
+  else {
+    const big = r => r.data ? BigInt('0x' + r.data.slice(0, 64)) : 0n; let k = 0; const unread = [];
+    for (const p of QUOTED.DODO) {
+      const [fee, vault, price] = [state[k++], state[k++], state[k++]], name = `DODO ${POOL_PAIRS[p]}（${p.slice(0, 6)}）`, known = KNOWN_STOPPED[p];
+      if (!fee.ok || !vault.ok || !price.ok || fee.data.length < 64 || vault.data.length < 128 || price.data.length < 64) { unread.push(name); continue; }
+      const base = big(vault), quote = BigInt('0x' + vault.data.slice(64, 128)), decimals = DODO_QUOTE_DECIMALS[p] ?? 6;
+      // 池內資金折成計價幣（另一個幣用池子自己的參考價換算）；不到 1 U（計價幣不是穩定幣就 0.001 顆）算抽空。
+      const value = Number(quote + base * big(price) / 10n ** 18n) / 10 ** decimals, empty = value < (decimals === 6 ? 1 : 0.001), closed = big(fee) >= 10n ** 18n;
+      const bp = (Number(big(fee)) / 1e14).toFixed(2);
+      if (known) {
+        if (known === 'closed' && !closed) out.alerts.push({kind: 'reopened', pool: p, text: `${name}：原本關閉，現在 LP 費 ${bp}bp${empty ? '，但池內沒有資金' : ''}`});
+        else if (known === 'closed' && empty) out.alerts.push({kind: 'drained', pool: p, text: `${name}：原本關閉但資金還在，現在資金被抽走了`});
+        else if (known === 'empty' && !empty) out.alerts.push({kind: 'refilled', pool: p, text: `${name}：原本是空的，現在池內有資金${closed ? '，但 LP 費 100%（關閉）' : `，LP 費 ${bp}bp`}`});
+        else out.known.push(`${name}${known === 'closed' ? '關閉' : '空的'}`);
+      } else if (closed) out.alerts.push({kind: 'closed', pool: p, text: `${name}：已關閉（LP 費 100%）${empty ? '，池內沒有資金' : ''}`});
+      else if (empty) out.alerts.push({kind: 'empty', pool: p, text: `${name}：池內資金被抽空`});
+    }
+    const oracle = state[k++], current = oracle.ok && oracle.data.length >= 64 ? '0x' + oracle.data.slice(24, 64).toLowerCase() : null;
+    if (current !== WOO_ORACLE) { k += WOO_BASES.length; out.alerts.push({kind: 'oracle', pool: WOO_POOL, text: current ? `WOO 換了預言機（${current}），各幣能不能交易這次沒檢查` : 'WOO 的預言機位址讀不到，各幣能不能交易這次沒檢查'}); }
+    else for (const t of WOO_BASES) {
+      const r = state[k++], symbol = tokenOf(t).symbol, known = KNOWN_STOPPED[symbol];
+      if (!r.ok || r.data.length < 256) { unread.push(`WOO 的 ${symbol}`); continue; }
+      const on = BigInt('0x' + r.data.slice(192, 256)) !== 0n;
+      if (known) { if (on) out.alerts.push({kind: 'resumed', pool: symbol, text: `WOO 的 ${symbol}：原本停用，現在可以交易`}); else out.known.push(`WOO 的 ${symbol} 停用`); }
+      else if (!on) out.alerts.push({kind: 'off', pool: symbol, text: `WOO 的 ${symbol}：目前停用`});
+    }
+    if (unread.length) out.problems.push(`${unread.join('、')}（現況讀不到）`);
+  }
+  return out;
+}
+
+// 給手機看的幾行字：{title, alerts, known, problems}。
+function statusSummary(s) {
+  if (!s) return null;
+  if (s.error) return {title: '特殊池狀態：檢查失敗', alerts: [], known: null, problems: [`全部（${String(s.error).replace(/https?:\/\/\S+/g, '[節點]')}）`]};
+  const checked = `近 ${s.hours.toFixed(1)} 小時`;
+  return {title: s.alerts.length ? `特殊池狀態：${s.alerts.length} 項（${checked}）` : s.problems.length ? `特殊池狀態：只檢查了一部分（${checked}）` : `特殊池狀態：沒有異常（${checked}）`,
+    alerts: s.alerts.map(a => a.text), known: s.known.length ? '已知停用、沒有變化：' + s.known.join('、') : null, problems: s.problems};
 }
 
 // 測一個節點網址能不能用：回 'ok'、'wrong-chain' 或 'unreachable'。
@@ -543,6 +715,15 @@ function draw(r) {
 
 const requests = c => `公共節點 ${c.node} 次、自訂節點 ${c.own} 次、幣安 ${c.binance} 次`;
 const num = (x, d = 2) => x === null || x === undefined || Number.isNaN(x) ? '—' : x.toFixed(d);
+// 特殊池狀態：有異常才列；沒檢查到的項目要明講。
+function statusCard(s) {
+  const view = statusSummary(s); if (!view) return null;
+  const card = el('div', {class: 'card'}), items = [...view.alerts, ...view.problems.map(p => '沒檢查到：' + p)];
+  card.append(el('div', {class: 'head' + (items.length ? ' err' : ''), text: view.title}));
+  if (items.length) card.append(el('ul', {}, items.map(t => el('li', {text: t}))));
+  if (view.known) card.append(el('p', {class: 'dim', text: view.known}));
+  return card;
+}
 const table = (heads, rows) => el('table', {}, [el('tr', {}, heads.map(h => el('th', {text: h}))), ...rows.map(r => el('tr', {}, r.map(c => el('td', {text: c}))))]);
 
 function drawReport(r) {
@@ -568,7 +749,7 @@ function drawReport(r) {
   if (r.special.length) card.append(el('h2', {text: '報價型的池'}), table(['池', '成交', '當下', '5 秒'], r.special.map(row)));
   card.append(el('h2', {text: '各幣對（前 8）'}), table(['幣對', '成交', '當下', '5 秒'], r.pairs.slice(0, 8).map(row)));
   card.append(el('p', {class: 'dim', text: requests(r.counters)}));
-  $('reportOut').replaceChildren(card);
+  $('reportOut').replaceChildren(...[statusCard(r.status), card].filter(Boolean));
 }
 
 let busy = false;
